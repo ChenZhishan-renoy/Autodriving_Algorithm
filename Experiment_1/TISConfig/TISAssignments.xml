@@ -1,0 +1,11 @@
+﻿<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<ExperimentConfig>
+  <Federates>
+    <Federate federateId="0" hostId="localhost" gpuId="default gpu" />
+    <Federate federateId="1" hostId="localhost" gpuId="default gpu" />
+  </Federates>
+  <SensorAssignments>
+    <SensorAssignment sensorId="TIS_1" federateId="0" />
+    <SensorAssignment sensorId="TIS_2" federateId="1" />
+  </SensorAssignments>
+</ExperimentConfig>

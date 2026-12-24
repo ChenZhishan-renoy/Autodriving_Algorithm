@@ -1,0 +1,457 @@
+function [delta_steer, Throttle, Brake_pressure, Auto_GearShift, lane_change_flag, emergency_flag, ...
+    debug_obstacle_dist, debug_obstacle_ttc, debug_lane_viable, debug_left_valid, debug_right_valid] = AutonomousDrivingAlgorithm(...
+    v, x_veh, y_veh, heading, yaw_rate, ...
+    LMS_Data, ...
+    TIS1_Range, TIS1_Theta, TIS1_DopplerVelocity, TIS1_TargetID, ...
+    TIS2_Range, TIS2_Theta, TIS2_DopplerVelocity, TIS2_TargetID, ...
+    pf_steer, pf_throttle, pf_brake)
+%#codegen
+% AutonomousDrivingAlgorithm 封闭直路仿真，接口沿用原模块。不识别法定方向，不假设车道数。
+% 仅用于已确认无侧后方盲区交通的实验。左右均允许临时借道。
+% 0 PathFollower，1 确认，2 绕出，3 借道行驶，4 回原路径。
+DT = 0.01;
+ENABLE_LC = true;
+% 只在本次上传的 Experiment_1 直路使用备用几何。换道路场景务必设为 false。
+% 不包含障碍物的坐标、车道方向或指定换道方向。占用和制动始终由雷达评估。
+USE_EXPERIMENT1_GEOMETRY = true;
+SHOW_REASON = true;     % 诊断：Scope 5 原因码，Scope 6 方向盘指令（度）；false 恢复原调试输出
+STEER_SIGN = 1.0;       % 正方向盘角左转为 +1
+TIS_SIGN = 1.0;         % 正 Theta 在左为 +1
+RATIO = 20.0;           % 与 PathFollower 对齐，需核对 p.SteerRatio
+L = 2.609;
+VREF = 15.0;
+TLC = 2.5;
+A_FULL = 6.0;           % 假设可实现减速度幅值，m/s^2，需标定
+P_FULL = 100.0;         % bar，需按 Dynamics_Simple 标定
+FAR = 1.0e6;
+persistent lastReject firstBrake mapStart usedMap
+persistent passS obsV backStart backY returnTime leftHold rightHold
+persistent mode side count sx sy sh width planLen lastCmd
+persistent oldKey oldR age rate gap seen hold brakeLevel clearTime stable
+if isempty(mode)
+    lastReject = 0.0; firstBrake = 0.0; usedMap = false;
+    mapStart = abs(double(x_veh))<1.0 && abs(double(y_veh)+1.75)<0.25;
+    passS = 0.0; obsV = 0.0; backStart = 0.0; backY = 0.0;
+    returnTime = 0.0; leftHold = 0.0; rightHold = 0.0;
+    mode = int32(0); side = 0.0; count = 0.0;
+    sx = 0.0; sy = 0.0; sh = 0.0; width = 3.5; planLen = 42.0;
+    lastCmd = 0.0; oldKey = 0.0; oldR = FAR; age = 0.0;
+    rate = 0.0; gap = FAR; seen = 0.0; hold = 0.0;
+    brakeLevel = 0.0; clearTime = 0.0; stable = 0.0;
+end
+speed = max(0.0,double(v));
+px = double(x_veh); py = double(y_veh);
+h = double(heading)*pi/180;
+Auto_GearShift = int32(1);
+
+active = mode >= 2;
+if ~active
+    sx = px; sy = py; sh = h;
+end
+% 在换道起点冻结道路方向，避免跨线瞬间左右车道编号跳变。
+s = (px-sx)*sin(sh)+(py-sy)*cos(sh);
+y = -(px-sx)*cos(sh)+(py-sy)*sin(sh);
+psi = atan2(sin(sh-h),cos(sh-h)); % 车头相对道路左偏为正
+% 利用所有有效点重建直线边界，消除换道时车身偏转的影响。
+[hostOK,leftW,rightW,center,nValid,nLines] = lanes10(LMS_Data,psi);
+% 可选的已知道路几何补充，只有方向和已测边界不冲突时启用。
+mapUsed = false;
+if ~active && abs(px)<1.0 && abs(py+1.75)<0.25
+    mapStart = true;
+end
+if USE_EXPERIMENT1_GEOMETRY && mapStart && px>=-0.1 && px<240 && ...
+        abs(sin(h)-1)<0.002 && abs(py)<6.0
+    lane = round((py+5.25)/3.5);
+    mapCenter = -5.25+3.5*lane-py;
+    if lane>=0 && lane<=3 && abs(mapCenter)<0.45 && ...
+            (hostOK || nLines<2) && (~hostOK || abs(center-mapCenter)<0.30)
+        if ~hostOK
+            center = mapCenter; hostOK = true; mapUsed = true;
+        end
+        if lane<3 && leftW<=0
+            leftW = 3.5; mapUsed = true;
+        elseif lane>=3
+            leftW = 0.0;
+        end
+        if lane>0 && rightW<=0
+            rightW = 3.5; mapUsed = true;
+        elseif lane<=0
+            rightW = 0.0;
+        end
+    end
+end
+dest = side*width;
+if mode==4
+    dest = 0.0;
+end
+% 2. 两路检测均投影到同一个道路坐标系。只凭空白回波不能确认后方。
+[d1,k1,r1,a1,b1,t1,o1,ok1,oy1] = scan9(TIS1_Range,TIS1_Theta,TIS1_DopplerVelocity,...
+    TIS1_TargetID,150.0,TIS_SIGN,y,psi,active,dest,speed);
+[d2,k2,r2,a2,b2,t2,o2,ok2,oy2] = scan9(TIS2_Range,TIS2_Theta,TIS2_DopplerVelocity,...
+    TIS2_TargetID,30.0,TIS_SIGN,y,psi,active,dest,speed);
+d = d1; key = k1; radial = r1;
+if d2 < d1
+    d = d2; key = k2; radial = r2;
+end
+targetGap = min(t1,t2);
+% 左右评分是观测到的最小余量，负值代表有冲突。短暂丢帧仍保持占用。
+scoreL = min(a1,a2); scoreR = min(b1,b2);
+leftHold = max(0.0,leftHold-DT); rightHold = max(0.0,rightHold-DT);
+if scoreL<=0
+    leftHold = 0.8;
+end
+if scoreR<=0
+    rightHold = 0.8;
+end
+leftOK = hostOK && leftW>0 && leftHold<=0;
+rightOK = hostOK && rightW>0 && rightHold<=0;
+origin = min(o1,o2);
+% 原目标仍被实测、ID 匹配且横向已分离，可撤销该目标的短时保留。
+separated = mode==2 && d>=FAR && targetGap>=FAR && oldKey~=0 && ...
+    ((ok1==oldKey && abs(oy1-y)>2.10+abs(sin(psi))) || ...
+     (ok2==oldKey && abs(oy2-y)>2.10+abs(sin(psi))));
+if separated
+    if brakeLevel>=2
+        brakeLevel = 1.0; clearTime = 0.0;
+    end
+    hold = 0.0;
+end
+% 记住原车道障碍物的大致通过位置，以免换道后失去回波就立刻回切。
+if mode==2 || mode==3
+    passS = passS+obsV*DT;
+    if origin<75 && s+origin+3.51>passS+4
+        passS = s+origin+3.51;
+    end
+end
+% 3. 每 0.12 s（约三次雷达刷新）差分同一 ID 的纵向距离。
+% 新目标按静止物保守初始化。Doppler 幅值只用于初始化，不猜正负。
+age = age + DT;
+if d < FAR
+    if key ~= oldKey || oldR >= FAR || abs(d-gap) > 4.0
+        rate = max(speed,min(radial,45.0));
+        oldKey = key; oldR = d; age = 0.0; seen = 0.0;
+    elseif age >= 0.119
+        meas = min(65.0,max(-40.0,(oldR-d)/age));
+        rate = max(0.0,0.35*rate+0.65*meas);
+        oldR = d; age = 0.0;
+    end
+    seen = seen+DT; gap = d; hold = 0.24;
+elseif hold > 0.0 && ~(active && abs(y)>2.4 && abs(y-dest)<1.2)
+    hold = max(0.0,hold-DT);
+    gap = max(0.0,gap-rate*DT);
+else
+    gap = FAR; oldR = FAR; oldKey = 0.0; rate = 0.0;
+    seen = 0.0; hold = 0.0;
+end
+ttc = FAR;
+if gap < FAR && rate > 0.25
+    ttc = gap/rate;
+end
+% 4. 每个状态都评估纵向风险。原车道目标仅在车身横向分离后移除。
+% 近距采用自车速度作为静止障碍的制动后备，避免估速偏小。
+vc = rate;
+if gap < 32.0 && rate > 0.55*speed
+    vc = max(vc,speed);
+end
+stopDist = 4.0 + 0.40*vc + vc*vc/(2*A_FULL);
+urgent = gap <= stopDist || ttc <= 1.35;
+partial = gap <= stopDist+6.0 || ttc <= 2.15;
+if (mode == 2 || mode == 4) && targetGap < FAR
+    % 目标车道有新障碍时同步制动，不盲目打回原车道。
+    dstStop = 4.0+0.40*speed+speed*speed/(2*A_FULL);
+    urgent = urgent || targetGap <= dstStop;
+    partial = partial || targetGap <= dstStop+8.0;
+end
+if urgent
+    brakeLevel = 2.0; clearTime = 0.0;
+elseif partial
+    brakeLevel = max(1.0,brakeLevel); clearTime = 0.0;
+elseif brakeLevel > 0.0
+    clearTime = clearTime+DT;
+    % 紧急制动中回波完全消失不能作为解除依据，防止近距盲区再起步。
+    blindStop = brakeLevel >= 2 && d >= FAR && targetGap >= FAR;
+    if ~blindStop && clearTime >= 0.50 && gap > stopDist+7 && ttc > 2.5
+        brakeLevel = 0.0; clearTime = 0.0;
+    end
+end
+% 5. 目标、车道、时间、纵向余量均满足后连续确认。低速不启动。
+% 触发前必须有连续目标和最少两次不同雷达周期的观测。
+% 先同时确认车道和目标，再用制动余量及换道时间双重约束。
+reason = 0.0;
+if active
+    reason = 10.0;
+elseif ~ENABLE_LC
+    reason = 1.0;
+elseif d >= FAR
+    reason = 2.0;
+elseif seen < 0.13
+    reason = 11.0;
+elseif nValid==0 && ~mapUsed
+    reason = 12.0;
+elseif nLines<2 && ~mapUsed
+    reason = 13.0;
+elseif ~hostOK || abs(center)>=0.45
+    reason = 3.0;
+elseif leftW<=0 && rightW<=0
+    reason = 4.0;
+elseif ~(leftOK || rightOK)
+    reason = 5.0;
+elseif brakeLevel>0
+    reason = 14.0;
+elseif gap<=stopDist+8 || ttc<=TLC+0.45
+    reason = 6.0;
+elseif speed<6 || speed>20 || abs(double(yaw_rate))>=3
+    reason = 7.0;
+elseif rate<=1.0 || gap>max(65.0,rate*(TLC+1.6))
+    reason = 8.0;
+end
+% 记住首次制动前的拒绝条件。避免停车后的低速/TTC 覆盖原始原因。
+if ~active && brakeLevel==0 && speed>5 && d<70
+    if reason==0
+        lastReject = 9.0;
+    elseif reason~=6 && reason~=14
+        lastReject = reason;
+    elseif lastReject==0 || lastReject==11 || lastReject==8
+        lastReject = 6.0;
+    end
+end
+if ~active && brakeLevel>0 && firstBrake==0
+    firstBrake = lastReject;
+    if firstBrake==0
+        firstBrake = reason;
+    end
+end
+viable = reason==0.0;
+if ~active
+    if viable
+        if rightOK && (~leftOK || scoreR >= scoreL)
+            choice = -1.0; w = rightW;
+        else
+            choice = 1.0; w = leftW;
+        end
+        if side ~= choice || mode == 0
+            count = 0.0;
+        end
+        side = choice; count = count+DT; mode = int32(1);
+        if count >= 0.08
+            width = w+side*center;
+            dest = side*width; planLen = max(24.0,speed*TLC);
+            mode = int32(2); stable = 0.0;
+            firstBrake = 0.0; lastReject = 0.0; usedMap = mapUsed;
+            passS = gap+3.51; obsV = max(0.0,speed-rate);
+            returnTime = 0.0;
+        end
+    else
+        count = 0.0; side = 0.0; mode = int32(0);
+    end
+end
+% 6. 原车道没有前向冲突，且已越过记忆障碍一段距离，才规划返回。
+if mode==3
+    innerOK = (side<0 && leftW>0) || (side>0 && rightW>0);
+    if s>passS+12 && origin>=FAR && innerOK && hostOK && abs(center)<0.45 && ...
+            brakeLevel==0 && speed>5 && abs(psi)<0.06 && abs(double(yaw_rate))<3
+        returnTime = returnTime+DT;
+    else
+        returnTime = 0.0;
+    end
+    if returnTime>=0.40
+        mode = int32(4); backStart = s; backY = y; dest = 0.0;
+        stable = 0.0; planLen = max(24.0,speed*TLC);
+    end
+end
+cmd = double(pf_steer);
+if mode >= 2
+    startY = 0.0; fromS = 0.0;
+    if mode==4
+        startY = backY; fromS = backStart;
+    end
+    u = max(0.0,min(1.0,(s-fromS)/planLen));
+    amp = dest-startY;
+    refY = startY+amp*u^3*(10-15*u+6*u^2);
+    slope = amp*30*u^2*(1-u)^2/planLen;
+    second = amp*60*u*(1-u)*(1-2*u)/(planLen^2);
+    curv = second/((1+slope*slope)^1.5);
+    err = refY-y; errH = atan(slope)-psi;
+    look = min(14.0,max(6.0,0.65*speed));
+    k = curv+2.0*err/(look^2)+2.0*sin(errH)/look;
+    cmd = STEER_SIGN*RATIO*atan(L*k)*180/pi;
+    if u >= 0.98 && abs(y-dest)<0.32 && abs(psi)<0.045 && abs(double(yaw_rate))<4
+        stable = stable+DT;
+    else
+        stable = 0.0;
+    end
+    if stable >= 0.20
+        if mode==4
+            mode = int32(0); side = 0.0; count = 0.0;
+            stable = 0.0; returnTime = 0.0;
+        else
+            mode = int32(3);
+        end
+    end
+    cmd = max(-500.0,min(500.0,cmd));
+    cmd = lastCmd+max(-600*DT,min(600*DT,cmd-lastCmd));
+end
+delta_steer = cmd; lastCmd = cmd;
+% 7. 油门单位 %，制动压力单位 bar。制动最后仲裁，禁止同时输出油门。
+gas = double(pf_throttle); pressure = double(pf_brake);
+if mode >= 2
+    gas = max(0.0,min(24.0,8+10*(VREF-speed)));
+    pressure = min(25.0,max(0.0,8*(speed-VREF-0.8)));
+end
+if mode == 1 || ttc < 3.1 || (mode==2 && gap<FAR)
+    gas = 0.0;
+end
+if brakeLevel >= 2
+    pressure = P_FULL;
+elseif brakeLevel >= 1
+    pressure = max(pressure,45.0);
+end
+Brake_pressure = max(0.0,min(P_FULL,pressure));
+Throttle = max(0.0,min(100.0,gas));
+if Brake_pressure > 0
+    Throttle = 0.0;
+end
+lane_change_flag = mode;
+emergency_flag = brakeLevel >= 2;
+debug_obstacle_dist = gap;
+debug_obstacle_ttc = ttc;
+debug_lane_viable = double(viable);
+% 诊断码：0 可启动，1 换道关闭，2 无前向目标，3 本车道异常，
+% 4 缺相邻外边线，5 邻道占用，6 制动或时间不足，7 车速或横摆，
+% 8 太远或未接近，10 已执行，11 目标确认，12 无有效点，13 不足两条边界，14 制动中。
+% 15 进入换道后纵向位移非正，16 已转向但车身实际偏向相反方向。
+debug_left_valid = double(leftOK && ~active);
+if SHOW_REASON
+    % 9 确认过程未完成，20 借助工程道路几何执行。停止后保留首次制动前原因。
+    if mode>=2 && usedMap
+        reason = 20.0;
+    elseif mode<2 && firstBrake>0
+        reason = firstBrake;
+    end
+    if mode==2 && s< -0.5
+        reason = 15.0;
+    elseif mode==2 && side*y < -0.30
+        reason = 16.0;
+    end
+    debug_lane_viable = reason;
+    debug_left_valid = delta_steer;
+end
+debug_right_valid = double(rightOK && ~active);
+end
+
+function [ok,wl,wr,c,nValid,n] = lanes10(bus,psi)
+% 固定大小的横向直方图，0.1 m/bin。任意排列的 8x200 总线均按点处理。
+% 仅适用于近似直路。不使用单个噪声点构造车道。
+hits = zeros(201,1); sums = zeros(201,1);
+lo = 1.0e6*ones(201,1); hi = -1.0e6*ones(201,1);
+nValid = 0.0; cp = cos(psi); sp = sin(psi);
+for q = 1:numel(bus)
+    if bus(q).HEADER.valid
+        x = double(bus(q).DATA.X); a = double(bus(q).DATA.Y);
+        if isfinite(x) && isfinite(a) && x>=-2.0 && x<=50.0
+            nValid = nValid+1;
+            z = (x+1.70)*sp+a*cp;
+            if abs(z)<=9.7
+                k = 101+round(10*z);
+                hits(k) = hits(k)+1; sums(k) = sums(k)+z;
+                lo(k) = min(lo(k),x); hi(k) = max(hi(k),x);
+            end
+        end
+    end
+end
+% 合并邻近分箱并要求至少两个纵向分离的采样点；重复回波不能生成新车道。
+zList = zeros(8,1); n = 0; skip = 0;
+for k = 1:201
+    if hits(k)>0 && k>skip
+        skip = min(k+4,201);
+        total = 0.0; zSum = 0.0; xmin = 1.0e6; xmax = -1.0e6;
+        for t=k:skip
+            total = total+hits(t); zSum = zSum+sums(t);
+            xmin = min(xmin,lo(t)); xmax = max(xmax,hi(t));
+        end
+        if total>=2 && xmax-xmin>=0.5 && n<8
+            n = n+1; zList(n) = zSum/total;
+        end
+    end
+end
+% 从左到右降序。实际检测多少条就处理多少条。
+for i = 2:n
+    for j = i:-1:2
+        if zList(j)>zList(j-1)
+            tmp = zList(j); zList(j) = zList(j-1); zList(j-1) = tmp;
+        end
+    end
+end
+ok = false; wl = 0.0; wr = 0.0; c = 0.0;
+p = 0; 
+for k = 1:n-1
+    if zList(k)>0 && zList(k+1)<0
+        p = k;
+    end
+end
+if p<1
+    return
+end
+c = 0.5*(zList(p)+zList(p+1));
+w = zList(p)-zList(p+1);
+ok = w>=2.8 && w<=4.2;
+if p>1
+    a = zList(p-1)-zList(p);
+    if a>=2.8 && a<=4.2
+        wl = 0.5*(w+a);
+    end
+end
+if p+2<=n
+    b = zList(p+1)-zList(p+2);
+    if b>=2.8 && b<=4.2
+        wr = 0.5*(w+b);
+    end
+end
+end
+
+function [d,id,rv,left,right,tg,orig,oid,oy] = scan9(R,A,D,I,limit,sgn,y,psi,active,dest,v)
+d = 1.0e6; id = 0.0; rv = 0.0; left = 1.0e6; right = 1.0e6; orig = 1.0e6; oid = 0.0; oy = 0.0; tg = 1.0e6;
+n = min(min(numel(R),numel(A)),min(numel(D),numel(I)));
+for i = 1:n
+    r = double(R(i)); a = double(A(i)); key = double(I(i));
+    if ~isfinite(key) || key==0 || ~isfinite(r) || ~isfinite(a) || r<0.1 || r>limit
+        continue
+    end
+    ang = psi+sgn*a*pi/180;
+    % 两台前雷达均安装在车体参考点前 3.51 m，纵距仍以车头为准。
+    x = r*cos(ang); z = y+3.51*sin(psi)+r*sin(ang);
+    dr = abs(double(D(i)));
+    if ~isfinite(dr)
+        dr = 0.0;
+    end
+    % 未校准 Doppler 正负号。用幅值和保守接近速度估计筛除快速来车。
+    budget = max(65.0,8.0+max(v,dr)*5.5);
+    if x > -20
+        if z>1.45 && z<6.3
+            left = min(left,x-budget);
+        end
+        if z< -1.45 && z> -6.3
+            right = min(right,x-budget);
+        end
+    end
+    if x>0 && abs(z)<2.15
+        if x<orig
+            orig = x; oid = key; oy = z;
+        end
+    end
+    if x<=0
+        continue
+    end
+    if active && abs(z-dest)<2.15
+        tg = min(tg,x*max(v,1.0)/max(max(v,1.0),dr));
+    end
+    % 考虑车头偏转带来的横向扫掠，覆盖两车近似半宽之和。
+    inPath = abs(z-y)<2.10+1.0*abs(sin(psi));
+    if inPath && x<d
+        d = x; id = key; rv = abs(double(D(i)));
+        if ~isfinite(rv)
+            rv = 0.0;
+        end
+    end
+end
+end

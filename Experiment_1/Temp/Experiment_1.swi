@@ -1,0 +1,19 @@
+# create sensor mounts and cameras
+TIS_1_mount = visnodes.VisTransform.createTransformNode(r"TIS_1_mount")
+scene.Audi_A3_1.addChild(TIS_1_mount)
+scene.getTransformChild("TIS_1_mount")
+TIS_1_mount.setTranslation(3.50999999046326, 0, 0.449999988079071)
+TIS_1_mount.setRotation(0, 1, 0, 0)
+
+TIS_2_mount = visnodes.VisTransform.createTransformNode(r"TIS_2_mount")
+scene.Audi_A3_1.addChild(TIS_2_mount)
+scene.getTransformChild("TIS_2_mount")
+TIS_2_mount.setTranslation(3.50999999046326, 0, 0.449999988079071)
+TIS_2_mount.setRotation(0, 1, 0, 0)
+
+LMSSensor_1_mount = visnodes.VisTransform.createTransformNode(r"LMSSensor_1_mount")
+scene.Audi_A3_1.addChild(LMSSensor_1_mount)
+scene.getTransformChild("LMSSensor_1_mount")
+LMSSensor_1_mount.setTranslation(1.70000004768372, 0, 1.32000005245209)
+LMSSensor_1_mount.setRotation(0, 1, 0, 0)
+

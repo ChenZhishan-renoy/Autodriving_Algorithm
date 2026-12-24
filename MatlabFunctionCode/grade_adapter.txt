@@ -1,0 +1,91 @@
+function [throttle_pct, brake_bar, request_N, residual_N] = grade_adapter( ...
+    velocity_ms, grade_percent, base_throttle_pct, base_brake_bar, mode)
+%#codegen
+% 仅用于前进工况仿真。由 CGRWSC Research 原下坡模型改写。
+% 输入依次为车速、坡度百分数、基础油门、基础制动、模式。
+% 0 旁路；1 平路模拟坡度；2 已含坡度力的模型做反向前馈。
+% 前两个输出是最终指令，禁止再次与原油门或制动相加。
+% 后两个输出单位 N，分别为请求的轮端增量和模型估计未实现的增量。
+M = 1820.0;
+R = 0.31;
+ETA = 0.88;
+K_BRAKE = 109.2; % 示例 N/bar：1820*6/100。实际使用前拟合制动增益。
+P_MAX = 100.0;   % 只约束本模块新增制动，不削弱原制动。
+u = double(base_throttle_pct);
+p = double(base_brake_bar);
+v = double(velocity_ms);
+grade = double(grade_percent);
+sel = double(mode);
+if ~isfinite(u) || ~isfinite(p) || p<0
+    u = 0.0;
+end
+if ~isfinite(p)
+    p = 0.0;
+end
+p = max(p,0.0);
+u = min(100.0,max(0.0,u));
+if p>0
+    u = 0.0;
+end
+throttle_pct = u;
+brake_bar = p;
+request_N = 0.0;
+residual_N = 0.0;
+if ~isfinite(grade) || grade==0 || (sel~=1 && sel~=2)
+    return
+end
+request_N = -M*9.81*sin(atan(grade/100.0));
+if sel==2
+    request_N = -request_N;
+end
+residual_N = request_N;
+% 保护已有制动、停车与主动收油。制动时不做任何坡度修正。
+if p>0 || ~isfinite(v) || v<=0.5 || (u==0 && request_N>0)
+    return
+end
+% 根据车速估计挡位；真实挡位、转速可用时应替换此估计。
+ratios = [3.54 2.16 1.41 1.00 0.83 0.68];
+gear = 1;
+for k=1:5
+    if 3.6*v >= 20*k
+        gear = gear+1;
+    end
+end
+ratio = ratios(gear)*3.9;
+rpm = min(6000.0,max(800.0,v/R*ratio*60/(2*pi)));
+rpm_bp = [800 1000 1500 2000 2500 3000 3500 4000 4500 5000 5500 6000];
+% 继承示例图谱，列对应 0、25、50、75、100% 油门，扭矩单位 N·m。
+T = [12 35 58 82 105;15 42 70 98 125;20 55 92 130 165;
+     24 65 108 152 190;26 72 120 168 205;28 76 126 176 210;
+     27 75 125 175 208;26 73 122 170 205;25 70 118 165 200;
+     24 67 112 157 192;22 62 104 146 180;20 56 94 132 165];
+i = 1;
+for k=2:11
+    if rpm>=rpm_bp(k)
+        i=k;
+    end
+end
+w = (rpm-rpm_bp(i))/(rpm_bp(i+1)-rpm_bp(i));
+curve = T(i,:)+w*(T(i+1,:)-T(i,:));
+% 从当前扭矩出发求总需求，避免重复加入零油门扭矩。
+j = min(4,1+floor(u/25));
+baseT = curve(j)+(u/25-(j-1))*(curve(j+1)-curve(j));
+gain = ratio*ETA/R;
+wantT = baseT+request_N/gain;
+gotT = min(curve(5),max(curve(1),wantT));
+if wantT<=curve(1)
+    throttle_pct = 0.0;
+    brake_bar = min(P_MAX,(curve(1)-wantT)*gain/K_BRAKE);
+elseif wantT>=curve(5)
+    throttle_pct = 100.0;
+else
+    j = 1;
+    for k=2:4
+        if wantT>=curve(k)
+            j=k;
+        end
+    end
+    throttle_pct = 25*((j-1)+(wantT-curve(j))/(curve(j+1)-curve(j)));
+end
+residual_N = request_N-((gotT-baseT)*gain-brake_bar*K_BRAKE);
+end

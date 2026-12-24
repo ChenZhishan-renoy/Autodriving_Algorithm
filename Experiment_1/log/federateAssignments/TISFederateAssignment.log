@@ -1,0 +1,31 @@
+federates:
+[
+  {
+    federateId: 0
+    moduleName: TISFederate
+    instanceName: TISFederate_0
+    hostName: laptop-8rdr2otq
+    gpuId: -1
+    sensors: 
+    [
+      {
+        index: 0
+        name: TIS_1
+      }
+    ]
+  }
+  {
+    federateId: 1
+    moduleName: TISFederate
+    instanceName: TISFederate_1
+    hostName: laptop-8rdr2otq
+    gpuId: -1
+    sensors: 
+    [
+      {
+        index: 1
+        name: TIS_2
+      }
+    ]
+  }
+]
