@@ -120,4 +120,14 @@
 
 不加坡度模块时，直接把 `AutonomousDrivingAlgorithm` 的 `Throttle` 和 `Brake_pressure` 接到 `Dynamics_Simple` 的第 2、3 路。接好后按 `Ctrl + D` 更新模型，再点击 `Run`。
 
-> （注：部分内容由豆包 AI 生成）
+## 效果展示
+
+[点击查看效果展示视频](videos/demo.mp4)
+
+
+<video width="720" controls>
+  <source src="videos/效果展示.mp4" type="video/mp4">
+  你的浏览器不支持视频播放。
+</video>
+
+
