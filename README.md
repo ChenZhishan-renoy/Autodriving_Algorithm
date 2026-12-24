@@ -124,3 +124,9 @@
 
 [![效果展示](images/video-cover.png)](videos/效果展示.mp4)
 
+<video width="720" controls>
+  <source src="videos/效果展示.mp4" type="video/mp4">
+  你的浏览器不支持视频播放。
+</video>
+
+
