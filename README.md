@@ -122,7 +122,8 @@
 
 ## 效果展示
 
-[![效果展示](images/video-cover.png)](videos/效果展示.mp4)
+[点击查看效果展示视频](videos/demo.mp4)
+
 
 <video width="720" controls>
   <source src="videos/效果展示.mp4" type="video/mp4">
