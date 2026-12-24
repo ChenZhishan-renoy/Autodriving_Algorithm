@@ -119,5 +119,3 @@
 > **坡度参数：** 图中两个常量默认为 `0`。要在平路上模拟坡度，将 `Constant1` 设为 `1`，`Constant` 填 `5` 表示上坡 5%，填 `-5` 表示下坡 5%。若模型已经包含坡度重力，且需要抵消其影响，才使用模式 `2`。
 
 不加坡度模块时，直接把 `AutonomousDrivingAlgorithm` 的 `Throttle` 和 `Brake_pressure` 接到 `Dynamics_Simple` 的第 2、3 路。接好后按 `Ctrl + D` 更新模型，再点击 `Run`。
-
-> （注：部分内容由豆包 AI 生成）
