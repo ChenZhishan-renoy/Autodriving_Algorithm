@@ -64,7 +64,7 @@
 
 双击主车 Audi_A3_1，在子系统的空白处双击，搜索 `MATLAB Function`。图 2 右下角是自动驾驶模块，左上角是可选的坡度模块。
 
-打开 `AutonomousDrivingAlgorithm.txt`，把全部代码复制到右下角的模块里。要模拟坡度，再添加一个 `MATLAB Function`，粘贴 `grade_adapter.m` 的全部代码。
+打开 `AutonomousDrivingAlgorithm.txt`，把全部代码复制到右下角的模块里。要模拟坡度，再添加一个 `MATLAB Function`，粘贴 `grade_adapter.txt` 的全部代码。
 
 <p align="center">
 
